@@ -166,17 +166,134 @@ pub(super) fn save_from_anywhere(
     result.map(|()| target)
 }
 
-/// Downloads `file` into `folder`, checked as [`save`] does.
+/// Copies `reader` into `<folder>/<file.name>`, hashing on the way and keeps it only when the
+/// size and checksum match. An interrupted read leaves the partial file in place, so the next
+/// attempt can resume it from the beginning of that file's byte range.
+pub fn save(
+    file: &FileRef,
+    reader: impl Read,
+    folder: &Path,
+    progress: &dyn Fn(f32),
+) -> Result<PathBuf, String> {
+    if let Some(why) = refuse(file) {
+        return Err(why);
+    }
+    save_from_anywhere(file, reader, folder, progress)
+}
+
+/// The resumable counterpart used by both remote downloads and local test registries.
+pub(super) fn save_from_anywhere(
+    file: &FileRef,
+    mut reader: impl Read,
+    folder: &Path,
+    progress: &dyn Fn(f32),
+) -> Result<PathBuf, String> {
+    if let Some(why) = refuse_file(file) {
+        return Err(why);
+    }
+    let (algo, want) = file.checksum().expect("refuse checks for one");
+    fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let target = folder.join(&file.name);
+    let part = folder.join(format!(".{}.part", file.name));
+    let result = (|| {
+        let mut out = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&part)
+            .map_err(|e| format!("{}: {e}", part.display()))?;
+        let mut hasher = Hasher::for_file(file);
+        let mut done = 0u64;
+        let mut buf = vec![0u8; 1 << 16];
+
+        // Re-hash the existing prefix before appending. This makes resumed downloads verifiable
+        // without storing a separate, potentially stale hash-state sidecar.
+        {
+            let mut prefix = fs::File::open(&part).map_err(|e| e.to_string())?;
+            loop {
+                let n = prefix.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                done += n as u64;
+                if done > MAX || (file.size > 0 && done > file.size) {
+                    return Err("The partial download is larger than its source says.".into());
+                }
+                hasher.update(&buf[..n]);
+            }
+        }
+
+        if done > 0 {
+            progress(done as f32 / file.size.max(1) as f32);
+        }
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("Download interrupted: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            done = done.saturating_add(n as u64);
+            if done > MAX || (file.size > 0 && done > file.size) {
+                return Err("The download is larger than its source says.".into());
+            }
+            hasher.update(&buf[..n]);
+            out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            progress(done as f32 / file.size.max(1) as f32);
+        }
+        if file.size > 0 && done != file.size {
+            return Err(format!("Got {done} bytes of {}.", file.size));
+        }
+        let got = hasher.hex();
+        if !got.eq_ignore_ascii_case(want) {
+            // A complete but invalid prefix cannot be resumed meaningfully.
+            return Err(format!(
+                "The {algo} checksum doesn't match: the file isn't the one its source lists. \
+                 Nothing was installed."
+            ));
+        }
+        out.sync_all().map_err(|e| e.to_string())?;
+        drop(out);
+        fs::rename(&part, &target).map_err(|e| format!("{}: {e}", target.display()))
+    })();
+    if result.is_err() {
+        // Preserve only a genuinely incomplete prefix. Invalid/oversized partial data is unsafe
+        // to append to, so discard it; read/transport errors are handled by fetch below.
+        if let Ok(metadata) = fs::metadata(&part) {
+            if metadata.len() > MAX || (file.size > 0 && metadata.len() > file.size) {
+                let _ = fs::remove_file(&part);
+            }
+        }
+    }
+    result.map(|()| target)
+}
+
+/// Downloads a file, resuming a verified-size partial prefix with an HTTP Range request.
 pub fn fetch(file: &FileRef, folder: &Path, progress: &dyn Fn(f32)) -> Result<PathBuf, String> {
     if let Some(why) = refuse(file) {
         return Err(why);
     }
-    let response = agent(&file.url)
-        .get(&file.url)
-        .call()
-        .map_err(|e| match e {
-            ureq::Error::Status(code, _) => format!("{} answered {code}.", file.url),
-            ureq::Error::Transport(t) => format!("No connection: {t}"),
-        })?;
+    fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let part = folder.join(format!(".{}.part", file.name));
+    let offset = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    if offset > MAX || (file.size > 0 && offset > file.size) {
+        let _ = fs::remove_file(&part);
+    }
+    let offset = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+
+    let mut request = agent(&file.url).get(&file.url);
+    if offset > 0 {
+        request = request.set("Range", &format!("bytes={offset}-"));
+    }
+    let response = request.call().map_err(|e| match e {
+        ureq::Error::Status(code, _) => format!("{} answered {code}.", file.url),
+        ureq::Error::Transport(t) => format!("No connection: {t}"),
+    })?;
+
+    // A server may ignore Range. In that case restart from a clean partial file rather than
+    // appending the full response to an existing prefix.
+    let resumed = offset > 0 && response.status() == 206;
+    if offset > 0 && !resumed {
+        let _ = fs::remove_file(&part);
+    }
     save(file, response.into_reader(), folder, progress)
 }
